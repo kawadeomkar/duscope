@@ -95,6 +95,8 @@ within 1% of
 Otherwise nothing moves
 .RB ( expectation_mismatch ,
 exit 1), and the message names the items whose figures changed.
+An item that could not be read whole, whose figure is not known, is held by
+itself, by its bytes on disk.
 An item gone or replaced since, or refused now, is not moved, and the
 others go.
 .B \-\-yes

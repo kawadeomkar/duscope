@@ -758,7 +758,7 @@ fn refused_failure(plan: &Plan, verb: &str, moved: &str) -> Failure {
     );
     // A tool's reply may leave out the plan's last items, to fit the
     // client's limit: the message names the refused ones itself.
-    let places = refused_places(plan);
+    let places = refused_places(plan, true);
     if super::mcp::running_call().is_some() && !places.is_empty() {
         message.push_str(": ");
         message.push_str(&places);
@@ -790,16 +790,19 @@ fn refused_hint(plan: &Plan, verb: &str) -> String {
 const PLACES: usize = 10;
 
 /// A plan's refused items by their place in a tool call's items, which are
-/// the plan's, in order, each with its reason: the first [`PLACES`], and how
-/// many more; empty for none.
-fn refused_places(plan: &Plan) -> String {
+/// the plan's, in order, each with its reason where `reasons` asks for it:
+/// the first [`PLACES`], and how many more; empty for none.
+fn refused_places(plan: &Plan, reasons: bool) -> String {
     let refused: Vec<String> = plan
         .plan
         .items
         .iter()
         .enumerate()
         .filter(|(_, item)| item.action == "refused")
-        .map(|(at, item)| format!("items[{at}] ({})", item.reason.unwrap_or("refused")))
+        .map(|(at, item)| match item.reason.unwrap_or("refused") {
+            reason if reasons => format!("items[{at}] ({reason})"),
+            _ => format!("items[{at}]"),
+        })
         .collect();
     let more = refused.len().saturating_sub(PLACES);
     match &refused[..refused.len().min(PLACES)] {
@@ -811,7 +814,10 @@ fn refused_places(plan: &Plan) -> String {
 }
 
 /// The failure of a run whose only refused items are the ones
-/// `--expect-item-bytes` refused: which figure the first one missed.
+/// `--expect-item-bytes` refused: which figure the first one missed. Under
+/// an MCP tool call it names them all by their place first
+/// ([`refused_places`]), as [`refused_failure`] does: the tool's text block
+/// is cut short, and the first one's path alone can fill it.
 fn unexpected(plan: &Plan, expected: &[Option<u64>], moved: &str) -> Option<Failure> {
     let items = &plan.plan.items;
     if !items
@@ -825,11 +831,21 @@ fn unexpected(plan: &Plan, expected: &[Option<u64>], moved: &str) -> Option<Fail
         .iter()
         .enumerate()
         .find(|(_, item)| item.reason == Some(UNEXPECTED))?;
-    let count = format!(
+    let mut count = format!(
         "{} of the {} items free other than they were expected to, so nothing was {moved}",
         thousands(plan.refused_count() as u64),
         thousands(items.len() as u64),
     );
+    if super::mcp::running_call().is_some() {
+        count.push_str(": ");
+        // One reason for them all, which the sentence gives: repeated ten
+        // times it would push the first one's figures, and the hint, out of
+        // the text.
+        count.push_str(&refused_places(plan, false));
+        if plan.refused_count() > 1 {
+            count.push_str("; the first");
+        }
+    }
     // A directory a walk could not read whole: nothing says what it frees.
     if item.frees_bytes.is_none() {
         let message = format!(

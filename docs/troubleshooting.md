@@ -1085,7 +1085,8 @@ While acting, the Trash refuses a directory that the mount table, read again
 just before its move, lists a mount point in, or cannot be read for; and
 `--permanent` stops at a mount point, a btrfs subvolume, or a directory it
 cannot tell is not a mount point, under an item: that item fails
-`refused_path`, and what was removed before it stays removed. Under
+`refused_path`, and what was removed before it stays removed. An item that is refused only as the plan is made again after the
+answer fails the same way, with its `reason`, and the others go. Under
 `duscope mcp`, a path outside `--roots`, or longer than 4096 bytes, is refused
 with this code ([mcp.md](mcp.md#the---roots-rule)). `scans --prune` refuses an
 index directory whose `scans` or `out` is a symbolic link, before it removes
@@ -1124,7 +1125,9 @@ not be read whole, so what it frees is unknown: nothing was moved or deleted.
 After `yes` at `clean`'s question, or in the viewer's mark pane, the plan is
 made again before anything moves, and this code says that what it frees
 changed while the question waited: past 1% of what the plan showed, or of
-`--expect-bytes`. The message names the items whose figures changed
+`--expect-bytes`. An item that could not be read whole, whose figure is not
+known, is held by itself, by its bytes on disk. The message names the items
+whose figures changed
 ([limits.md](limits.md#what-is-checked-between-the-question-and-the-move)).
 Run `duscope clean` again to plan what is there now.
 
@@ -1135,7 +1138,8 @@ saved scan did not measure whole, whatever the figure: one made since the
 scan, one it did not enter, or one holding a directory it did not enter that
 has bytes under it. Such a directory's bytes come from the plan's own walk,
 which no figure from the scan can vouch for. When these are the only
-refusals, the call fails with this code; otherwise `refused_path`.
+refusals, the call fails with this code, and its message names each such item by
+its place in `items`; otherwise `refused_path`.
 
 What to do: run `duscope clean` without `--yes` and review the plan; when the
 tree changed since the figure was taken, take the figure again. For a directory

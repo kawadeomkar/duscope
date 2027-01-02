@@ -71,11 +71,12 @@
 //! waits would otherwise go with it, unasked. Each item still at its path as
 //! the plan saw it (its device and inode) is measured again; one gone or
 //! replaced since, or refused now, fails on its own and moves nothing, as the
-//! act's own checks would leave it. [`Plan::drift`] then holds what the items
-//! that act free now to `--expect-bytes`, or, without it, to what they freed
-//! in the plan shown, within 1%: beyond it nothing is acted on. What the act
-//! counts (`trashed_bytes`) is then what the items measured just before it,
-//! for each item the move reports moved.
+//! act's own checks would leave it, the refused one shown as refused with its
+//! reason. [`Plan::drift`] then holds what the items that act free now to
+//! `--expect-bytes`, or, without it, to what they freed in the plan shown,
+//! within 1%: beyond it nothing is acted on. What the act counts
+//! (`trashed_bytes`) is then what the items measured just before it, for each
+//! item the move reports moved.
 //!
 //! [`within_one_percent`] is `--expect-bytes`' test, made before anything is
 //! touched. [`Plan::refuse_unexpected_items`] holds each item to its own
@@ -158,6 +159,11 @@ pub struct Plan {
     idents: Vec<(u64, u64)>,
     /// Where each item's figures come from, in the plan's order.
     priced: Vec<Priced>,
+    /// The bytes on disk the plan's own walk met of each item, each inode
+    /// once, where one walked it: counted the same way in every plan, where
+    /// an item's `allocated_bytes` may come from the scan in one and from
+    /// the tree in the next, and the two count a link apart.
+    walked: Vec<Option<u64>>,
 }
 
 /// Where an item's figures come from.
@@ -328,50 +334,98 @@ const DRIFTED: usize = 3;
 /// again after the answer ([`Plan::drift`]): over the items that would act,
 /// what they freed when shown and free now, `--expect-bytes` when given, and
 /// each item whose figure moved, by its path, then and now (`None`: not
-/// known).
+/// known). An item neither plan knows the figure of, as where part of it
+/// cannot be read, counts in neither total: it is held by its bytes on disk,
+/// those of it that the plan's walk reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drift {
-    /// What the items that would act freed in the plan shown.
+    /// What the items that would act freed in the plan shown, those whose
+    /// figure is known.
     pub shown: u64,
     /// What they free now.
     pub now: u64,
     /// `--expect-bytes`, which the plan is held to when given.
     pub expected: Option<u64>,
-    /// Each item whose figure moved: its path, then and now.
+    /// Each item whose figure moved: its path, then and now. An item neither
+    /// plan knows the figure of has two entries: its figure, `None` twice,
+    /// then its bytes on disk.
     pub items: Vec<(String, Option<u64>, Option<u64>)>,
 }
 
 impl Drift {
-    /// The drift in one sentence, each figure as `size` writes it, ending
-    /// with why nothing was `moved` (moved, deleted): the totals, then the
-    /// first items that changed and how many more did.
+    /// The drift in words, each figure as `size` writes it, with why nothing
+    /// was `moved` (moved, deleted): a sentence on what the plan frees, the
+    /// totals, then the first items that changed and how many more did; and
+    /// one on the items whose figure no plan knows, by their bytes on disk.
+    /// Either is left out where nothing it speaks of moved.
     pub fn message(&self, size: &dyn Fn(u64) -> String, moved: &str) -> String {
+        let (mut known, mut unknown) = (Vec::new(), Vec::new());
+        let mut items = self.items.iter();
+        while let Some(item) = items.next() {
+            if let (_, None, None) = item {
+                unknown.extend(items.next());
+            } else {
+                known.push(item);
+            }
+        }
         let held = match self.expected {
             Some(n) => format!("not within 1% of --expect-bytes {}", size(n)),
             None => "more than 1%".to_owned(),
         };
-        let figure = |bytes: Option<u64>| bytes.map_or_else(|| "not known".to_owned(), size);
-        let mut message = format!(
-            "while the question waited, what the plan frees went from {} to {}, {held}, so \
-             nothing was {moved}",
-            size(self.shown),
-            size(self.now)
-        );
-        let named: Vec<String> = self
-            .items
-            .iter()
-            .take(DRIFTED)
-            .map(|(path, then, now)| format!("{path} from {} to {}", figure(*then), figure(*now)))
-            .collect();
-        if !named.is_empty() {
-            message.push_str(": ");
-            message.push_str(&named.join("; "));
+        let mut message = "while the question waited, ".to_owned();
+        let frees = unknown.is_empty()
+            || self.expected.is_some()
+            || known
+                .iter()
+                .any(|(_, then, now)| then.is_none() || now.is_none())
+            || !within_one_percent(self.now, self.shown);
+        if frees {
+            let _ = write!(
+                message,
+                "what the plan frees went from {} to {}, {held}, so nothing was {moved}",
+                size(self.shown),
+                size(self.now)
+            );
+            name_moved(&mut message, &known, size);
         }
-        let more = self.items.len().saturating_sub(DRIFTED);
-        if more > 0 {
-            let _ = write!(message, "; and {more} more");
+        if !unknown.is_empty() {
+            let whose = match unknown.len() {
+                1 => "1 item whose freed bytes are not known changed".to_owned(),
+                n => format!("{n} items whose freed bytes are not known changed"),
+            };
+            let _ = if frees {
+                write!(
+                    message,
+                    ". The bytes on disk of {whose} by more than 1% too"
+                )
+            } else {
+                write!(
+                    message,
+                    "the bytes on disk of {whose} by more than 1%, so nothing was {moved}"
+                )
+            };
+            name_moved(&mut message, &unknown, size);
         }
         message
+    }
+}
+
+/// Adds the first of `items`, entries of [`Drift::items`], to `message`,
+/// each path with its figures then and now, and how many more there are.
+fn name_moved(
+    message: &mut String,
+    items: &[&(String, Option<u64>, Option<u64>)],
+    size: &dyn Fn(u64) -> String,
+) {
+    let figure = |bytes: Option<u64>| bytes.map_or_else(|| "not known".to_owned(), size);
+    for (n, (path, then, now)) in items.iter().take(DRIFTED).enumerate() {
+        let (then, now) = (figure(*then), figure(*now));
+        let before = if n == 0 { ": " } else { "; " };
+        let _ = write!(message, "{before}{path} from {then} to {now}");
+    }
+    let more = items.len().saturating_sub(DRIFTED);
+    if more > 0 {
+        let _ = write!(message, "; and {more} more");
     }
 }
 
@@ -383,41 +437,59 @@ impl Plan {
     /// (`--expect-bytes`), what they free now must meet it, every figure
     /// known; without, it must lie within 1% of what they freed in this
     /// plan, and no item's figure may have become known or unknown since.
+    /// What neither plan knows the figure of is held by its bytes on disk,
+    /// as the plan's own walk met them, each such item within 1% of its own:
+    /// counted as 0 it could grow by any amount unseen, and counted with the
+    /// others it would hide what they gained, or they what it did.
     pub fn drift(&self, now: &Plan, expected: Option<u64>) -> Option<Drift> {
-        let acting: Vec<(Option<u64>, &PlanItem)> = self
-            .plan
-            .items
-            .iter()
-            .zip(&now.plan.items)
-            .filter(|(_, item)| item.action != "refused" && item.error.is_none())
-            .map(|(shown, item)| (shown.frees_bytes, item))
+        let acting: Vec<(usize, &PlanItem, &PlanItem)> = (0..)
+            .zip(self.plan.items.iter().zip(&now.plan.items))
+            .filter(|(_, (_, item))| item.action != "refused" && item.error.is_none())
+            .map(|(at, (then, now))| (at, then, now))
             .collect();
-        let shown: u64 = acting.iter().map(|(then, _)| then.unwrap_or(0)).sum();
-        let total: u64 = acting
-            .iter()
-            .map(|(_, item)| item.frees_bytes.unwrap_or(0))
-            .sum();
+        let on_disk =
+            |plan: &Plan, at: usize| plan.walked[at].unwrap_or(plan.plan.items[at].allocated_bytes);
+        // `--expect-bytes` is held to the whole plan shown, whatever is
+        // refused since.
+        let shown: u64 = match expected {
+            Some(_) => self.plan.total_frees_bytes,
+            None => acting
+                .iter()
+                .filter_map(|(_, then, _)| then.frees_bytes)
+                .sum(),
+        };
+        let total: u64 = acting.iter().filter_map(|(.., now)| now.frees_bytes).sum();
+        // The entries of each item whose figure moved.
+        let mut items = Vec::new();
+        let mut known = true;
+        let mut unread_held = true;
+        for &(at, then, item) in &acting {
+            let (was, is) = (then.frees_bytes, item.frees_bytes);
+            known &= was.is_some() == is.is_some();
+            let mut moved = |was, is| items.push((item.path.clone(), was, is));
+            if was != is {
+                moved(was, is);
+            } else if is.is_none() {
+                let (was, is) = (on_disk(self, at), on_disk(now, at));
+                if !within_one_percent(is, was) {
+                    unread_held = false;
+                    moved(None, None);
+                    moved(Some(was), Some(is));
+                }
+            }
+        }
         let holds = match expected {
             Some(n) => {
-                acting.iter().all(|(_, item)| item.frees_bytes.is_some())
+                acting.iter().all(|(.., now)| now.frees_bytes.is_some())
                     && within_one_percent(total, n)
             }
-            None => {
-                acting
-                    .iter()
-                    .all(|(then, item)| then.is_some() == item.frees_bytes.is_some())
-                    && within_one_percent(total, shown)
-            }
+            None => known && unread_held && within_one_percent(total, shown),
         };
-        (!holds).then(|| Drift {
+        (!holds).then_some(Drift {
             shown,
             now: total,
             expected,
-            items: acting
-                .iter()
-                .filter(|(then, item)| *then != item.frees_bytes)
-                .map(|(then, item)| (item.path.clone(), *then, item.frees_bytes))
-                .collect(),
+            items,
         })
     }
 }
@@ -503,12 +575,13 @@ pub fn clean_plan_until(
 /// acts on whose path still holds the device and inode it saw is planned
 /// again, with its figures as they are now; an item gone or replaced since
 /// keeps its figures and fails as the act would fail it (`path_changed`),
-/// and one the plan made again refuses keeps them and fails `refused_path`
-/// with the reason: neither moves. [`Plan::drift`] says whether what the
-/// others free now still answers the question; [`clean_execute`] acts on
-/// the plan returned. The plan made again fails as [`clean_plan_until`]
-/// does: an item from a handle that changed since the scan is
-/// [`CoreError::PathChanged`].
+/// and one the plan made again refuses keeps them and is refused in the plan
+/// returned, with its `reason`, and with the error (`refused_path`) that
+/// makes it one of the act's failures: neither moves, and the totals leave
+/// the refused one out. [`Plan::drift`] says whether what the others free
+/// now still answers the question; [`clean_execute`] acts on the plan
+/// returned. The plan made again fails as [`clean_plan_until`] does: an item
+/// from a handle that changed since the scan is [`CoreError::PathChanged`].
 pub fn clean_recheck_until(
     shown: &Plan,
     items: &[CleanItem],
@@ -546,10 +619,14 @@ fn rechecked(
         let made = planned(&again, index, q, shown.method, stop)?;
         for (k, &at) in still.iter().enumerate() {
             let item = &made.plan.items[k];
+            now.walked[at] = made.walked[k];
             if made.idents[k] != shown.idents[at] {
                 now.plan.items[at].error = Some(changed(&item.path));
             } else if let Some(reason) = item.reason.filter(|_| item.action == "refused") {
-                now.plan.items[at].error = Some(refused_now(&item.path, reason, moved));
+                let now = &mut now.plan.items[at];
+                now.action = "refused";
+                now.reason = Some(reason);
+                now.error = Some(refused_now(&item.path, reason, moved));
             } else {
                 now.plan.items[at] = item.clone();
                 now.priced[at] = made.priced[k];
@@ -605,6 +682,7 @@ fn planned(
     let mut planned = Vec::with_capacity(items.len());
     let mut ids = Vec::with_capacity(items.len());
     let mut priced = Vec::with_capacity(items.len());
+    let mut walked = Vec::with_capacity(items.len());
     let mut unentered_bytes = Vec::with_capacity(items.len());
     let mut linked = HashSet::new();
     // What the scan's excludes left out, which no row holds.
@@ -672,6 +750,7 @@ fn planned(
         planned.push(plan_item(&item.path, stat, &facts, reason, method));
         ids.push(id.filter(|_| from_scan));
         priced.push(from);
+        walked.push(walk.as_ref().map(|walk| walk.allocated));
         unentered_bytes.push(
             walk.filter(|_| from == Priced::Partly)
                 .map_or(0, |walk| walk.unentered),
@@ -695,6 +774,7 @@ fn planned(
         method,
         idents: founds.iter().map(|found| found.stat.ident()).collect(),
         priced,
+        walked,
     })
 }
 
@@ -1719,7 +1799,9 @@ fn cut(path: &mut Vec<u8>, name: &[u8]) {
 ///
 /// The tally leaves out as well each file under `path` that `rules` say the
 /// saved scan's excludes left out, its bytes counted with those under the
-/// unentered directories. The rules hold `path`'s own path below the scan's
+/// unentered directories. A file with a link in both parts counts with what
+/// the rows hold, whichever link the walk meets first. The rules hold
+/// `path`'s own path below the scan's
 /// root, which every file's is matched below: the walk keeps a name and a
 /// parent of each directory it has met and not yet closed, and of each
 /// above one, and builds a file's path only to match it ([`Rels`]).
@@ -1736,6 +1818,8 @@ fn walked_by(
     let mut seen = HashSet::new();
     let mut allocated = 0u64;
     let mut under_unentered = 0u64;
+    // The files with more than one link counted there, met nowhere else yet.
+    let mut only_unentered = HashSet::new();
     let mut failed = false;
     let (mut mount, mut linked, mut holds) = (false, false, None);
     let mut tally = Tally::new();
@@ -1797,6 +1881,9 @@ fn walked_by(
         if under || left_out_by(&mut rels, &entry, stop) {
             if counted {
                 under_unentered = under_unentered.saturating_add(entry.allocated);
+                if entry.kind != Kind::Dir && entry.nlink > 1 {
+                    only_unentered.insert((entry.dev, entry.ino));
+                }
             }
             if let Some(dir) = entry.dir.filter(|_| under) {
                 left_out.insert(dir);
@@ -1807,6 +1894,10 @@ fn walked_by(
             tally.dirs += 1;
         } else {
             tally.files += 1;
+            // The scan's rows hold it: it is not among what they leave out.
+            if entry.nlink > 1 && only_unentered.remove(&(entry.dev, entry.ino)) {
+                under_unentered = under_unentered.saturating_sub(entry.allocated);
+            }
         }
         tally.apparent = tally.apparent.saturating_add(entry.apparent);
         tally.allocated = tally.allocated.saturating_add(entry.allocated);
@@ -2568,7 +2659,10 @@ fn plan_item(
 }
 
 /// Acts on each item the plan does not refuse, by its method, recording its
-/// outcome: `trashed` or `deleted`, or `failed` with why.
+/// outcome: `trashed` or `deleted`, or `failed` with why. An item that
+/// failed as the plan was made again ([`clean_recheck_until`]) counts as
+/// failed here and is left, one refused then with no outcome, as any
+/// refused item has none.
 ///
 /// - **The Trash.** An item whose path no longer holds what the plan saw
 ///   (gone, or another device and inode) is `path_changed` and left alone;
@@ -2590,25 +2684,30 @@ pub fn clean_execute(plan: &mut Plan) -> CleanOutcome {
 
 /// [`clean_execute`], stopped between two items once `stop` is set (Ctrl-C
 /// from a shell): the items it did not reach keep no `outcome`
-/// ([`Plan::unreached_count`]). The item under way when it is set goes on
-/// to its end: a move to the Trash is one rename, and a directory
+/// ([`Plan::unreached_count`]), and one that failed as the plan was made
+/// again counts as failed wherever it is. The item under way when it is set
+/// goes on to its end: a move to the Trash is one rename, and a directory
 /// `--permanent` is deleting is deleted whole.
 pub fn clean_execute_until(plan: &mut Plan, stop: &AtomicBool) -> CleanOutcome {
     let mut outcome = CleanOutcome::default();
     let method = plan.method;
     for (item, &ident) in plan.plan.items.iter_mut().zip(&plan.idents) {
-        if item.action == "refused" {
-            continue;
-        }
         // Found gone, replaced or refused as the plan was made again after
-        // the answer ([`clean_recheck_until`]): left where it is.
+        // the answer ([`clean_recheck_until`]): left where it is, and a
+        // failure, since the answer was to act on it. A refused item has no
+        // outcome.
         if item.error.is_some() {
-            item.outcome = Some("failed");
+            if item.action != "refused" {
+                item.outcome = Some("failed");
+            }
             outcome.failed_count += 1;
             continue;
         }
+        if item.action == "refused" {
+            continue;
+        }
         if stop.load(Ordering::Relaxed) {
-            break;
+            continue;
         }
         let done = match method {
             Method::Trash => trash(item, ident),

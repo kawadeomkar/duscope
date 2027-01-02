@@ -5,18 +5,25 @@
 //! the scan: the walk that measures it leaves out what the scan's rules
 //! left out, and counts it apart. These tests delete only the test's own
 //! files (`--permanent`): nothing here moves anything to a Trash.
+//!
+//! An item whose figure no plan knows is held by its bytes on
+//! disk, and one refused since the answer reads as refused.
 
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use duscope_testkit::TestEnv;
 use duscope_walk::glob::{Limits, Set};
 use duscope_walk::{Attrs, IgnoreRules, WalkOptions, walk};
 use globset::GlobBuilder;
 
-use super::{CleanItem, Drift, Method, Priced, clean_execute, clean_plan, clean_recheck_until};
+use super::{
+    CleanItem, Drift, Method, Priced, clean_execute, clean_execute_until, clean_plan,
+    clean_recheck_until,
+};
 use crate::arena::Arena;
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::query::ExplainQuery;
@@ -409,4 +416,404 @@ fn p5_core_19_an_ignore_file_leaves_out_what_it_did_and_one_changed_since_leaves
     )
     .unwrap();
     assert_eq!(plan.priced, [Priced::Changed]);
+}
+
+/// What neither plan knows the figure of is held by its bytes on disk: a
+/// folder holding one the walk cannot read frees nobody knows what, and what
+/// arrives beside the unread folder while the question waits would go with
+/// it, unasked.
+#[test]
+fn p5_core_28b_an_item_with_no_figure_is_held_by_its_bytes_on_disk() {
+    // As root, whom no mode stops, every folder is read.
+    if duscope_walk::effective_uid() == 0 {
+        return;
+    }
+    let env = TestEnv::new();
+    let (root, index) = saved(&env, &["dl", "other"], 2_000_000);
+    let shut = root.join("dl/shut");
+    fs::create_dir(&shut).unwrap();
+    fs::write(shut.join("s.bin"), b"s").unwrap();
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let stop = std::sync::Arc::default();
+    let list = items(&[root.join("dl"), root.join("other")]);
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    let shown = clean_plan(&list, &index, &q, Method::Permanent).unwrap();
+    let again = || clean_recheck_until(&shown, &list, &index, &q, &stop).unwrap();
+    let same = again();
+    // One block more, in an item of 2 MB: within 1%.
+    fs::write(root.join("dl/b.bin"), b"b").unwrap();
+    let little = again();
+    fs::write(root.join("dl/b.bin"), vec![2u8; 500_000]).unwrap();
+    let grown = again();
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for plan in [&shown, &same, &little, &grown] {
+        assert_eq!(plan.plan.items[0].frees_bytes, None);
+        assert!(plan.plan.items[1].frees_bytes.is_some());
+    }
+    assert_eq!(shown.drift(&same, None), None);
+    assert!(little.plan.items[0].allocated_bytes > shown.plan.items[0].allocated_bytes);
+    assert_eq!(shown.drift(&little, None), None);
+    let (then, now) = (
+        shown.plan.items[0].allocated_bytes,
+        grown.plan.items[0].allocated_bytes,
+    );
+    assert_eq!(
+        now - then,
+        blocks(&root.join("dl/b.bin")),
+        "what arrived, and nothing else"
+    );
+    let other = shown.plan.items[1].frees_bytes.unwrap();
+    let path = root.join("dl").to_string_lossy().into_owned();
+    // What the plan frees is what is known of it; `dl` has an entry for the
+    // figure no plan knows, then one for its bytes on disk.
+    let drift = Drift {
+        shown: other,
+        now: other,
+        expected: None,
+        items: vec![(path.clone(), None, None), (path, Some(then), Some(now))],
+    };
+    assert_eq!(shown.drift(&grown, None), Some(drift));
+    // --expect-bytes is met by no plan that holds an item with no figure,
+    // whatever its bytes on disk.
+    for figure in [other, then + other] {
+        let drift = shown.drift(&same, Some(figure)).expect("not met");
+        assert_eq!(drift.items, []);
+    }
+}
+
+/// What holds an item with no figure is what each plan's own walk met of it.
+/// Its bytes on disk come from the scan in the plan shown, which charges a
+/// file's to its first link, here outside the item, and from the tree once
+/// the item has changed, which counts the file: an empty file made in it is
+/// no growth, and one that is not empty is one of its own size.
+#[test]
+fn p5_core_28b_an_item_with_no_figure_is_held_by_what_the_walk_met() {
+    // As root, whom no mode stops, every folder is read.
+    if duscope_walk::effective_uid() == 0 {
+        return;
+    }
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    let (first, part) = (root.join("first"), root.join("part"));
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(part.join("shut")).unwrap();
+    fs::write(first.join("a.bin"), vec![1u8; 500_000]).unwrap();
+    fs::hard_link(first.join("a.bin"), part.join("a.bin")).unwrap();
+    fs::write(part.join("f.bin"), vec![1u8; 100_000]).unwrap();
+    let mode = |mode| {
+        fs::set_permissions(part.join("shut"), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o000);
+    let index = scanned(&env, &root, &WalkOptions::default(), "{}");
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let stop = std::sync::Arc::default();
+    let list = items(std::slice::from_ref(&part));
+    let met = ["", "shut", "a.bin", "f.bin"].map(|name| blocks(&part.join(name)));
+    let met: u64 = met.iter().sum();
+    let shown = clean_plan(&list, &index, &q, Method::Permanent).unwrap();
+    let again = || clean_recheck_until(&shown, &list, &index, &q, &stop).unwrap();
+    let new = part.join("new.bin");
+    fs::write(&new, b"").unwrap();
+    let empty = again();
+    fs::write(&new, vec![2u8; 300_000]).unwrap();
+    let grown = again();
+    mode(0o755);
+    assert_eq!(
+        shown.plan.items[0].allocated_bytes,
+        met - blocks(&part.join("a.bin")),
+        "the scan charged a.bin to its other link"
+    );
+    for plan in [&empty, &grown] {
+        assert_eq!(plan.plan.items[0].frees_bytes, None);
+        assert!(plan.plan.items[0].allocated_bytes >= met);
+    }
+    assert_eq!(shown.drift(&empty, None), None);
+    let path = part.to_string_lossy().into_owned();
+    let drift = shown.drift(&grown, None).expect("300 kB arrived");
+    let after = met + blocks(&new);
+    assert_eq!(
+        drift.items,
+        [(path.clone(), None, None), (path, Some(met), Some(after))]
+    );
+}
+
+/// A file with one link in a folder the scan's excludes kept it out of and
+/// one beside it is in the scan's figures, so it is none of what a walk adds
+/// to them, whichever of the two links the walk meets first: met under the
+/// excluded folder first it counted twice, and a plan made again with
+/// nothing changed had another figure.
+#[test]
+fn p5_core_28b_a_file_linked_in_an_excluded_folder_too_counts_once() {
+    let deep = "a/b/c/d/e/f/g";
+    for (file, link) in [
+        (deep.to_owned(), "ex".to_owned()),
+        ("a".to_owned(), format!("ex/{deep}")),
+    ] {
+        let env = TestEnv::new();
+        let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+        let item = root.join("it");
+        for dir in [&file, &link] {
+            fs::create_dir_all(item.join(dir)).unwrap();
+        }
+        fs::write(item.join(&file).join("x.bin"), vec![1u8; 700_000]).unwrap();
+        fs::hard_link(
+            item.join(&file).join("x.bin"),
+            item.join(&link).join("y.bin"),
+        )
+        .unwrap();
+        let index = scanned(&env, &root, &excluding(&["**/ex"]), "{}");
+        let caches = Caches::vendored();
+        let q = ExplainQuery {
+            caches: &caches,
+            env: &no_env,
+        };
+        // Each folder's blocks and the file's, once each.
+        let mut on_disk = blocks(&item) + blocks(&item.join(&file).join("x.bin"));
+        for dir in [&file, &link] {
+            let mut at = item.clone();
+            for name in Path::new(dir) {
+                at.push(name);
+                on_disk += blocks(&at);
+            }
+        }
+        let list = items(std::slice::from_ref(&item));
+        for _ in 0..10 {
+            let plan = clean_plan(&list, &index, &q, Method::Permanent).unwrap();
+            assert_eq!(plan.changed_count(), 0);
+            assert_eq!(
+                plan.plan.items[0].allocated_bytes, on_disk,
+                "{file} and {link}"
+            );
+        }
+    }
+}
+
+/// Folders of `sizes` bytes each under a tree, the last `unknown` of them
+/// holding one the walk cannot read; `change`, done to the tree while the
+/// question waits; and how the plan drifted, in words, its root as `T`. The
+/// known items are held together, and each item whose figure is not known by
+/// itself.
+fn drifted(sizes: &[usize], unknown: usize, change: &dyn Fn(&Path)) -> Option<String> {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    let dirs: Vec<PathBuf> = (0..sizes.len()).map(|n| root.join(n.to_string())).collect();
+    let shut = &dirs[sizes.len() - unknown..];
+    let mode = |mode: u32| {
+        for dir in shut {
+            fs::set_permissions(dir.join("shut"), fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    for (dir, &size) in dirs.iter().zip(sizes) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("a.bin"), vec![1u8; size]).unwrap();
+    }
+    for dir in shut {
+        fs::create_dir(dir.join("shut")).unwrap();
+    }
+    mode(0o000);
+    let index = scanned(&env, &root, &WalkOptions::default(), "{}");
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let list = items(&dirs);
+    let shown = clean_plan(&list, &index, &q, Method::Permanent).unwrap();
+    change(&root);
+    let now = clean_recheck_until(&shown, &list, &index, &q, &std::sync::Arc::default()).unwrap();
+    mode(0o755);
+    assert_eq!(shown.unread_count(), unknown);
+    let drift = shown.drift(&now, None)?;
+    let said = drift.message(&|n| format!("{n} bytes"), "moved");
+    Some(said.replace(&*root.to_string_lossy(), "T"))
+}
+
+/// What one item frees unknown hides no change of another: the items whose
+/// figures are known are held together, as they are beside none unknown, and
+/// each other item by its own bytes on disk.
+#[test]
+fn p5_core_28b_an_item_with_no_figure_hides_no_change_of_another() {
+    // As root, whom no mode stops, every folder is read.
+    if duscope_walk::effective_uid() == 0 {
+        return;
+    }
+    let write = |root: &Path, file: &str, size: usize| {
+        fs::write(root.join(file), vec![2u8; size]).unwrap();
+    };
+    // Nothing, and within 1%, each by itself: no drift.
+    for files in [&[][..], &["0/b", "1/b"]] {
+        let little = |root: &Path| files.iter().for_each(|file| write(root, file, 1));
+        assert_eq!(drifted(&[2_000_000, 2_000_000], 1, &little), None);
+    }
+    // A known item grows by less than 1% of the unknown one beside it.
+    let said = drifted(&[100_000, 10_000_000], 1, &|root| {
+        write(root, "0/b", 50_000);
+    })
+    .unwrap();
+    assert!(said.contains("what the plan frees went from "), "{said}");
+    assert!(
+        said.contains(": T/0 from ") && !said.contains("T/1"),
+        "{said}"
+    );
+    // And an unknown one by less than 1% of the known one.
+    let said = drifted(&[10_000_000, 100_000], 1, &|root| {
+        write(root, "1/b", 50_000);
+    })
+    .unwrap();
+    assert!(!said.contains("what the plan frees"), "{said}");
+    assert!(
+        said.contains(": T/1 from ") && !said.contains("T/0"),
+        "{said}"
+    );
+    // One grows by what another lost: of two unknown, and of one of each.
+    let swap = |root: &Path| {
+        write(root, "1/b", 400_000);
+        write(root, "0/a.bin", 600_000);
+    };
+    let said = drifted(&[1_000_000, 1_000_000], 2, &swap).unwrap();
+    assert!(
+        said.contains(" 2 items ") && !said.contains("what the plan frees"),
+        "{said}"
+    );
+    assert!(
+        said.contains("T/0 from ") && said.contains("; T/1 from "),
+        "{said}"
+    );
+    let said = drifted(&[1_000_000, 1_000_000], 1, &swap).unwrap();
+    let (known, unknown) = said.split_once(". ").unwrap();
+    assert!(
+        known.contains(": T/0 from ") && !known.contains("T/1"),
+        "{said}"
+    );
+    assert!(
+        unknown.contains(": T/1 from ") && !unknown.contains("T/0"),
+        "{said}"
+    );
+}
+
+/// The sentence on the items whose figures are not known: alone, and after
+/// the one on what the plan frees.
+#[test]
+fn p5_core_28b_the_message_names_an_item_with_no_figure_by_its_bytes_on_disk() {
+    let size = |n: u64| format!("{n} bytes");
+    let unknown = |path: &str| {
+        let path = path.to_owned();
+        [(path.clone(), None, None), (path, Some(100), Some(200))]
+    };
+    let mut drift = Drift {
+        shown: 10,
+        now: 10,
+        expected: None,
+        items: unknown("/t/a").to_vec(),
+    };
+    assert_eq!(
+        drift.message(&size, "moved"),
+        "while the question waited, the bytes on disk of 1 item whose freed bytes are not known \
+         changed by more than 1%, so nothing was moved: /t/a from 100 bytes to 200 bytes"
+    );
+    drift.now = 50;
+    drift
+        .items
+        .insert(0, ("/t/k".to_owned(), Some(2), Some(42)));
+    for path in ["/t/b", "/t/c", "/t/d"] {
+        drift.items.extend(unknown(path));
+    }
+    assert_eq!(
+        drift.message(&size, "deleted"),
+        "while the question waited, what the plan frees went from 10 bytes to 50 bytes, more \
+         than 1%, so nothing was deleted: /t/k from 2 bytes to 42 bytes. The bytes on disk of 4 \
+         items whose freed bytes are not known changed by more than 1% too: /t/a from 100 bytes \
+         to 200 bytes; /t/b from 100 bytes to 200 bytes; /t/c from 100 bytes to 200 bytes; and 1 \
+         more"
+    );
+}
+
+/// An item that is refused only as the plan is made again after the answer
+/// reads as one refused in the plan shown, with its reason, and keeps its
+/// error: it stays where it is, counts as failed, and the others go.
+#[test]
+fn p5_core_28b_an_item_refused_since_the_answer_reads_as_refused() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env, &["x", "y"], 9000);
+    let caches = Caches::vendored();
+    let shown_to = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    // By then the item is the home, which no plan moves.
+    let home = root.join("x");
+    let at_home = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
+    let now_to = ExplainQuery {
+        caches: &caches,
+        env: &at_home,
+    };
+    let list = items(&[root.join("x"), root.join("y")]);
+    for (method, moved) in [(Method::Trash, "moved"), (Method::Permanent, "deleted")] {
+        let shown = clean_plan(&list, &index, &shown_to, method).unwrap();
+        assert_eq!((shown.refused_count(), shown.acting_count()), (0, 2));
+        let mut now =
+            clean_recheck_until(&shown, &list, &index, &now_to, &std::sync::Arc::default())
+                .unwrap();
+        let (x, y) = (&now.plan.items[0], &now.plan.items[1]);
+        assert_eq!((x.action, x.reason), ("refused", Some("home")));
+        assert_eq!(x.outcome, None);
+        let error = x.error.as_ref().expect("why it stays");
+        assert_eq!(error.code, "refused_path");
+        assert_eq!(
+            error.message,
+            format!(
+                "{} is refused now (home), as the plan was made again after the answer, so it \
+                 was not {moved}",
+                x.path
+            )
+        );
+        assert_eq!(y, &shown.plan.items[1]);
+        // The totals and the counts leave it out, as they do every refused
+        // item, and what the other frees still answers the question.
+        assert_eq!((now.refused_count(), now.acting_count()), (1, 1));
+        assert_eq!(now.plan.total_allocated_bytes, y.allocated_bytes);
+        assert_eq!(Some(now.plan.total_frees_bytes), y.frees_bytes);
+        assert_eq!(shown.drift(&now, None), None);
+        // --expect-bytes, met by the whole plan shown, is not by what is
+        // left of it; the figure that moved is the one the plan showed.
+        let total = shown.plan.total_frees_bytes;
+        let drift = Drift {
+            shown: total,
+            now: now.plan.total_frees_bytes,
+            expected: Some(total),
+            items: Vec::new(),
+        };
+        assert_eq!(shown.drift(&now, Some(total)), Some(drift));
+        if method == Method::Trash {
+            continue;
+        }
+        // Stopped before it acts on `y`, the act still counts `x` after it.
+        let list = items(&[root.join("y"), root.join("x")]);
+        let shown = clean_plan(&list, &index, &shown_to, method).unwrap();
+        let mut stopped =
+            clean_recheck_until(&shown, &list, &index, &now_to, &std::sync::Arc::default())
+                .unwrap();
+        let outcome = clean_execute_until(&mut stopped, &AtomicBool::new(true));
+        assert_eq!((outcome.deleted_count, outcome.failed_count), (0, 1));
+        assert_eq!(stopped.unreached_count(), 1);
+        assert!(root.join("y").exists());
+        let outcome = clean_execute(&mut now);
+        assert_eq!((outcome.deleted_count, outcome.failed_count), (1, 1));
+        assert_eq!(now.unreached_count(), 0);
+        let x = &now.plan.items[0];
+        assert_eq!((x.action, x.reason), ("refused", Some("home")));
+        assert_eq!(x.outcome, None, "no outcome, as for any refused item");
+        assert!(x.error.is_some());
+        assert_eq!(now.plan.items[1].outcome, Some("deleted"));
+        assert!(root.join("x/a.bin").exists() && !root.join("y").exists());
+    }
 }

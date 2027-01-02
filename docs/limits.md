@@ -1134,10 +1134,15 @@ after `yes`, and before anything moves, the plan is made again: a `--from`
 handle's fifteen minutes are checked, each item whose path still holds the
 device and inode the plan saw is measured again, and what the items free now is
 held to what the plan showed, within 1%, or to `--expect-bytes` when it was
-given. Past that nothing moves (`expectation_mismatch`), and the message names
-the items whose figures changed. An item gone or replaced since, or refused
-now, is not moved, and the others go. `trashed_bytes` counts each item the
-Trash took at that last measure.
+given. An item that could not be read whole frees nobody knows what, so it is
+held by itself, by its bytes on disk, those of it that could be read: what
+arrives in a part that cannot be read goes unseen. The other items are held
+together, so one that grew by what another lost goes unseen too. Past 1%
+nothing moves (`expectation_mismatch`), and the message names the items whose
+figures changed. An item gone or replaced since, or refused now, is not moved,
+and the others go. `clean` says on a line of its own which item is refused now,
+and why; the viewer's pane marks it as refused, and its totals leave it out.
+`trashed_bytes` counts each item the Trash took at that last measure.
 
 Two windows are left. What is written into a directory after it was measured
 again, while the other items are measured and moved, goes with it: the window
