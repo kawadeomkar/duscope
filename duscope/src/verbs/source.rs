@@ -1483,15 +1483,17 @@ impl Source {
                 };
                 let id = index.meta().scan_id.as_str();
                 let dir = index_dir_of(index.file(), id);
+                // UTC to the minute, with its `Z`: the same time in every
+                // zone, saying which (`2026-12-23 05:27Z`).
                 let finished = iso8601(index.meta().finished_at);
+                let minute = finished.get(..16).unwrap_or(&finished).replace('T', " ");
                 format!(
-                    "{} {} · {} files · {} dirs · saved scan {} from {}",
+                    "{} {} · {} files · {} dirs · saved scan {} from {minute}Z",
                     output.units.size(total),
                     block.size_kind,
                     thousands(root.file_count),
                     thousands(root.dir_count),
                     dir.map_or_else(|| id.to_owned(), |dir| short_id(dir, id)),
-                    finished.get(..16).unwrap_or(&finished).replace('T', " "),
                 )
             }
         }

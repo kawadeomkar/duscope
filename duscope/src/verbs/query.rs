@@ -261,7 +261,7 @@ pub(super) fn top_envelope(
     )?;
     let page = query::top(&*asked.prepared.source.view(), &asked.q);
     check_seen(asked.q.after.as_ref(), page.total_count)?;
-    Ok(envelope(
+    let (envelope, footer, source) = envelope(
         asked.prepared,
         walk,
         verb,
@@ -270,7 +270,9 @@ pub(super) fn top_envelope(
         Vec::new(),
         asked.hash.as_deref(),
         output,
-    ))
+    );
+    let footer = shown(footer, &envelope);
+    Ok((envelope, footer, source))
 }
 
 /// [`TopAsked`] of `top` (or `scan`) on a source, from `cursor`'s page.
@@ -484,12 +486,14 @@ fn write_ranked<R: Ranked>(
         drop(view);
         let (envelope, footer, source) =
             envelope(prepared, walk, verb, depth, page, extra, hash, output);
+        let footer = shown(footer, &envelope);
         source.check()?;
         return output.list(&envelope, &footer);
     }
     let (mut envelope, footer, source) =
         envelope(prepared, walk, verb, depth, page, extra, hash, output);
     envelope.returned_count = rows.len() as u64;
+    let footer = shown(footer, &envelope);
     source.check()?;
     let view = source.view();
     let built = (0..rows.len())
@@ -1575,6 +1579,23 @@ fn envelope<T: Hinted>(
     };
     envelope.next = next::list(&envelope, source.index_file().as_deref());
     (envelope, footer, source)
+}
+
+/// `footer`, the one line for people, led by how many of the rows the query
+/// matched the page shows, where it shows fewer (`2 of 143 rows shown ·
+/// …`): `--limit`, or a page, left rows out, which the table and `--plain`
+/// say as JSON's `returned_count` and `total_count` do. `envelope` has its
+/// counts: a streamed page's rows are counted before they are written.
+pub(super) fn shown<T>(footer: String, envelope: &Envelope<T>) -> String {
+    if envelope.returned_count < envelope.total_count {
+        format!(
+            "{} of {} rows shown · {footer}",
+            crate::out::thousands(envelope.returned_count),
+            crate::out::thousands(envelope.total_count)
+        )
+    } else {
+        footer
+    }
 }
 
 /// `scan_age`: the scan finished longer ago than a tenth of the window

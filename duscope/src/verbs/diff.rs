@@ -16,6 +16,7 @@ use duscope_core::query::{
 use duscope_core::resolve::resolve_in_index;
 
 use super::next::Hints;
+use super::query::shown;
 use super::source::{self, LISTED_EXCLUDED, core_failure, read_block, scanned};
 use super::{Exit, Failure};
 use crate::cli::{self, DiffArgs};
@@ -276,6 +277,7 @@ fn write<C: Changes>(
         next: Vec::new(),
     };
     envelope.next = next(&envelope, new.file());
+    let footer = shown(footer, &envelope);
     check(old)?;
     check(new)?;
     if !stream {

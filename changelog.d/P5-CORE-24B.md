@@ -1,8 +1,10 @@
 ### Changed
 
-- `--since` and `--until` take a date in two forms and no other: `YYYY-MM-DD` alone, midnight in the local zone, or an RFC 3339 timestamp with its offset (`Z`, `z` or `±HH:MM`; `T`, `t` or a space before the time; at most nine fraction digits). Any other text is the `usage` error (exit 2), with a hint that shows both forms.
-- The refusal of an age in `m` (`--older-than 30m`) and of a fraction (`0.5h`) says that an age is a whole number of `h`, `d`, `w` or `y`, the smallest `1h`; the refusal of `m` advised a fraction of `h`, which is refused too.
-- `top --help`, `by-type --help` and `stale --help` say what their rows add up to: `top --files` and `stale` list each hard link of a file at the file's full size, and by-type's classes hold no directory's own bytes. `top --help` says that its filters judge the row cut-through lists, not the directory it passed, and that `--no-cut-through` judges each directory itself. docs/limits.md says each at length.
+- A table's and `--plain`'s footer now says how many of the rows the query matched it shows when `--limit` or a page left some out (`2 of 143 rows shown · …`), as `--json`'s `returned_count` and `total_count` do, `diff`'s too; only JSON said a list was cut. A whole list's footer is unchanged.
+- A saved scan's footer gives its time in UTC with its `Z` (`saved scan 3f9a from 2026-12-23 05:27Z`); it dropped the `Z`, so the time read as local.
+- `--since` and `--until` take a date in two forms and no other: `YYYY-MM-DD` alone, midnight in the local zone, or an RFC 3339 timestamp with its offset (`Z`, `z` or `±HH:MM`; `T`, `t` or a space before the time; at most nine fraction digits). Any other text is the `usage` error (exit 2); only a text in neither shape gets a hint, which shows both forms.
+- The refusal of an age in `m` (`--older-than 30m`) and of a fraction (`0.5h`) says that an age is a whole number of `h`, `d`, `w` or `y`, the smallest unit an hour; the refusal of `m` advised a fraction of `h`, which is refused too.
+- `top --help`, `by-type --help` and `stale --help` say what their rows add up to: `top --files` and `stale` list each hard link of a file at the file's full size, and by-type's classes hold no directory's own bytes. `top --help` says that its filters judge the row cut-through lists, not the directory it passed, that `--no-cut-through` judges each directory itself, and that `--exclude` leaves out a directory with everything in it. docs/limits.md says each at length.
 
 ### Fixed
 
