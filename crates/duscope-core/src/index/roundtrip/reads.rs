@@ -709,8 +709,15 @@ fn left_out(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
             continue;
         };
         let last = facts.rec.last_id;
-        let not_entered = s.arena.skipped().contains_key(&facts.dir)
-            && !held_out_import_unentered_mount(w, facts.dir)
+        // A later link of a folder with more than one hard link reads back
+        // as an entered folder that holds nothing: the saved scan does not
+        // mark the links the walk listed (docs/limits.md).
+        let skipped = s
+            .arena
+            .skipped()
+            .get(&facts.dir)
+            .is_some_and(|&skip| skip != Skip::LaterLink);
+        let not_entered = skipped && !held_out_import_unentered_mount(w, facts.dir)
             || s.arena.unreadable().contains_key(&facts.dir);
         same(
             out,

@@ -41,8 +41,8 @@ record names every writer, access path and stored fact at that commit; never bec
     cargo test -p duscope-core --lib index::roundtrip   # the part `just check` runs
     just verify-index                                   # that part, then the deeper run
 
-In debug, as `just check` builds them, measured 2026-12-31 with no other build or test running: the first part's ten
-tests take 4.09 to 4.11 s on macOS (Apple silicon, n = 3) and 8.32 to 12.50 s on Linux (8 cores, n = 12, in two
+In debug, as `just check` builds them, measured 2026-12-31 with no other build or test running: the first part, ten
+tests then, takes 4.09 to 4.11 s on macOS (Apple silicon, n = 3) and 8.32 to 12.50 s on Linux (8 cores, n = 12, in two
 sessions an hour apart), `p5_test_11_every_tree_of_up_to_three_entries_reads_back` setting the time; the deeper
 run's three tests take 4.1 min on macOS (n = 1) and 10.3 min on Linux (n = 1).
 `just test-pkg P5-TEST-11` runs the first part too, after building every test of the workspace. Run the deeper
@@ -57,6 +57,8 @@ that night's run, and files no issue.
 | `p5_test_11_every_tree_of_up_to_three_entries_reads_back` | every tree of up to 3 entries of 5 kinds (a directory, a file, a hard link, an unreadable directory, an excluded one) | 241 trees |
 | `p5_test_11_a_stopped_save_leaves_no_index` | `IndexWriter::write_until` stopped before it starts: no file is left | 1 |
 | `p5_test_11_the_round_trip_names_every_column_of_the_schema` | the schema's tables and columns against the check's list | 1 |
+| `p5_test_08c_folders_with_more_than_one_hard_link_read_back` | a folder with two links in the tree, each holding a file of its own, and one whose other link is outside: the later link listed and its file unread, from a scan and from each importer | 1 |
+| `p5_test_08c_the_links_of_folders_lie_where_hfs_plus_makes_them` | the generator alone: no link of a folder below another, in a volume's root directory, or beside another of its folder | 1,000 trees |
 | `p5_test_11_equal_files_rank_by_path_on_every_page` | 20 files, most of one size, in nested directories whose path order is not their id order: `top --files` at each limit, page by page, and each plan | 1 |
 | `p5_test_11_a_saved_import_with_modes_reads_back` | a fixed ncdu import with modes: files without an extension, with an execute bit and without, beside files of four other classes | 1 |
 | `p5_core_21_a_saved_scans_subvolume_share_counts_a_bind_mount_out` | a subvolume mounted on its own, holding a bind mount on its device: the volume roots and the subvolume's share, in the saved scan as in the scan | 1 |
@@ -117,6 +119,7 @@ Each of these is compared as the format states it, not skipped:
 | the root's name | the last component of its path | `dirs.name` holds the whole path; `TreeView::name` gives the last component | `dirs.name` |
 | an import's change time, access and creation times | not held | `ctime`, `atime`, `btime` NULL; a node reads no change time | "An import holds what its file held" |
 | an import's link count its file left out | not held | `nlink` NULL, read as 0; `hardlinks.nlink` the links it lists, at least 2 | `files.nlink` |
+| a later link of a folder with more than one hard link (HFS+) | listed and not entered (`Skip::LaterLink`) | an entered folder that holds nothing | docs/limits.md, "A folder with several hard links" |
 | an import's owners and modes | as its file gives them | kept, its `attrs` still `basic` | `scan_meta.attrs` |
 | a volume whose sizes the scan did not read | sizes 0 (`total_bytes` 0 says so) | `total_bytes`, `free_bytes` and `used_bytes` NULL | docs/index-format.md, `scan_volumes`, the `total_bytes` row ("NULL where the scan read no sizes for it") |
 | a node's flags | every storage flag | bits 0 to 7; the index's bits (256 and up) read as `upper_bound`, `unreadable`, `automount`, `linked_away` | the flags table |
@@ -162,9 +165,10 @@ of schema.sql.
 `walk_with`, with `WalkOptions` as `scan` sets them (`Tree::options`): every kind of entry; names that are not
 UTF-8 and every `files.ext` case; roots at `/r`, `/scan/r\xffoot` and `/`, and a file as the root; a file's
 apparent size up to 2^63 - 1 (a signed `st_size`, docs/index-format.md) and its allocated size up to 2^64 - 4,096,
-whose sums pass 2^64 - 1, and times before 1970; hard links of three inodes; clones and `may_share` files; storage
-flags; `--attrs full` owners, modes and times or none; directories that cannot be read (EACCES, ENOENT, EIO) and
-entries that cannot be examined or vanish; exclusions as `scan` makes them (an exclude glob, a `CACHEDIR.TAG`
+whose sums pass 2^64 - 1, and times before 1970; hard links of three inodes; folders with more than
+one hard link (HFS+), two to a device; clones and `may_share` files; storage flags; `--attrs full` owners, modes and
+times or none; directories that cannot be read (EACCES, ENOENT, EIO) and entries that cannot be examined or vanish;
+exclusions as `scan` makes them (an exclude glob, a `CACHEDIR.TAG`
 under `--exclude-caches`, a home's containers under `--skip-containers`); mounts of the local, overlay, kernel and
 network classes, bind mounts, firmlinks, subvolumes mounted or not, untriggered automount points; volumes with
 sizes read or not.
@@ -176,7 +180,7 @@ size, a `.gpscan`'s names as it reads them. An import's root is a directory, as 
 it holds no file near 2^63 bytes: an importer's sizes add up to 2^63 - 1 bytes at most.
 
 **Not covered:**
-- folder hard links, which a scan records now; a later package adds them to the check;
+- a folder with more than one hard link that lies below a link of another, which HFS+ can hold;
 - files `import` reads that duscope's exporters do not write (other tools' ncdu and `.gpscan` files, gdu's
   JSON), which the importers' own tests cover;
 - an incremental rescan's splice, held by the two tests named above;

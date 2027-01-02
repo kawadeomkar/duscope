@@ -34,6 +34,7 @@ mod tables;
 mod tree;
 mod want;
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -41,8 +42,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use duscope_testkit::TestEnv;
-use duscope_walk::{Attrs, DirId, walk_with};
+use duscope_walk::{Attrs, DirId, Kind, Share, walk_with};
 use proptest::prelude::*;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
 use rusqlite::Connection;
 
 use self::tree::{Pick, Scene, Tree};
@@ -833,6 +836,97 @@ fn by_type_query(classes: &Classes, size: SizeKind) -> ByTypeQuery<'_> {
         sort: query::SortKey::Size,
         reverse: false,
     }
+}
+
+/// Folders with more than one hard link (HFS+): one with two links in the
+/// tree, read through the first in the scan's order, `d1` in `d0`, and
+/// listed at the later one, `d3`, though each holds a file of its own; and
+/// one whose other link lies outside the root, read once the rest is. Each
+/// reads back, from the scan and from each importer.
+#[test]
+fn p5_test_08c_folders_with_more_than_one_hard_link_read_back() {
+    let (scene, meta) = PLAIN;
+    let picks: [Pick; 6] = [
+        (0, 0, 0, 100, 1),
+        (1, 29, 0, 200, 2),
+        (2, 12, 0, 300, 3),
+        (0, 29, 0, 400, 4),
+        (3, 12, 0, 500, 5),
+        (0, 29, 5, 600, 6),
+    ];
+    let env = TestEnv::new();
+    let s = scan(scene, &picks, meta, Source::Scan, &env.index_dir());
+    let names = |ids: &[u32]| -> Vec<&[u8]> { ids.iter().map(|&id| s.view(id).name).collect() };
+    let later: Vec<u32> = s
+        .arena
+        .skipped()
+        .iter()
+        .filter(|&(_, &skip)| skip == duscope_walk::Skip::LaterLink)
+        .map(|(&dir, _)| s.dir_id(dir))
+        .collect();
+    assert_eq!(names(&later), [&b"d3"[..]], "the links listed");
+    let files: Vec<u32> = (0..s.len())
+        .filter(|&id| s.view(id).dir.is_none())
+        .collect();
+    assert_eq!(names(&files), [&b"f2"[..]], "the files read");
+    for source in [
+        Source::Scan,
+        Source::Import {
+            gpscan: false,
+            no_links: false,
+            times_absent: false,
+        },
+        Source::Import {
+            gpscan: true,
+            no_links: false,
+            times_absent: false,
+        },
+    ] {
+        holds(scene, &picks, meta, source);
+    }
+}
+
+/// The generator puts a link of a folder only where HFS+ makes one: below
+/// no other link of a folder, in no volume's root directory (the scan's
+/// root at `/`, or a mount's), and beside no other link of its folder.
+#[test]
+fn p5_test_08c_the_links_of_folders_lie_where_hfs_plus_makes_them() {
+    let mut runner = TestRunner::deterministic();
+    let trees = (scenes(), prop::collection::vec(any::<Pick>(), 0..40));
+    let mut links = 0;
+    for _ in 0..1_000 {
+        let (scene, picks) = trees.new_tree(&mut runner).unwrap().current();
+        let tree = Tree::new(scene, &picks);
+        let folder = |at: usize| {
+            let entry = &tree.nodes[at].entry;
+            (entry.kind == Kind::Dir && entry.share == Share::Hardlink)
+                .then_some((entry.dev, entry.ino))
+        };
+        // A directory's entries come after it, so what lies at or below a
+        // link is known by the time the directory is reached.
+        let mut below = vec![false; tree.nodes.len()];
+        for (at, node) in tree.nodes.iter().enumerate() {
+            below[at] |= folder(at).is_some();
+            let volume_root = tree.volumes.iter().any(|v| v.mount_point == node.path);
+            let mut held = HashSet::new();
+            for &child in &node.children {
+                below[child] = below[at];
+                let Some(link) = folder(child) else { continue };
+                links += 1;
+                let path = tree.nodes[child].path.display();
+                assert!(!below[at], "{path} is below another link: {picks:?}");
+                assert!(
+                    !volume_root,
+                    "{path} is in a volume's root: {scene:?} {picks:?}"
+                );
+                assert!(
+                    held.insert(link),
+                    "{path} is beside another link of its folder: {picks:?}"
+                );
+            }
+        }
+    }
+    assert!(links > 200, "{links} links of folders in 1,000 trees");
 }
 
 /// A save stopped before it starts leaves no index, and none is read.

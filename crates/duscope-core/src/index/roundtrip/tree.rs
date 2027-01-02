@@ -3,7 +3,8 @@
 //! the real walk ([`duscope_walk::walk_with`]) through [`Tree`], a provider
 //! that serves it from memory with the facts a platform's provider reports:
 //! every kind, sizes whose sums pass 2^64 - 1, times before 1970, names
-//! that are not UTF-8, hard links, clones, storage flags, owners and modes,
+//! that are not UTF-8, hard links, folders with more than one hard link,
+//! clones, storage flags, owners and modes,
 //! directories that cannot be read, entries that cannot be examined or that
 //! vanish, mounts of each class the walk enters or leaves alone, bind
 //! mounts, firmlinks, subvolumes and automount points. What the scan
@@ -12,7 +13,7 @@
 //! with `x`, a directory's `CACHEDIR.TAG` under `--exclude-caches`, and a
 //! home's containers under `--skip-containers`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -104,6 +105,11 @@ pub(crate) enum What {
     Special(Kind),
     /// A link of one of three hard-linked inodes.
     Hardlink,
+    /// A link of one of two folders with more than one hard link (HFS+):
+    /// the walk reads each folder through its first link in the scan's
+    /// order, and lists every other without entering it
+    /// ([`Skip::LaterLink`]).
+    LinkedDir,
     /// A member of one of three clone groups.
     Clone,
     /// A file whose blocks may be shared with a clone the scan cannot group.
@@ -157,7 +163,8 @@ impl What {
             26 => What::Huge,
             27 => What::Unstatable(if what & 32 == 0 { 13 } else { 2 }),
             28 => What::Left,
-            // 12 to 17, and 29 to 31.
+            29 => What::LinkedDir,
+            // 12 to 17, 30 and 31.
             _ => What::File,
         }
     }
@@ -174,6 +181,7 @@ impl What {
                 | What::Firmlink
                 | What::Subvolume { .. }
                 | What::Automount
+                | What::LinkedDir
         )
     }
 
@@ -181,7 +189,9 @@ impl What {
     /// read.
     pub(crate) fn opens(self) -> bool {
         match self {
-            What::Dir | What::Bind | What::Firmlink | What::Subvolume { .. } => true,
+            What::Dir | What::Bind | What::Firmlink | What::Subvolume { .. } | What::LinkedDir => {
+                true
+            }
             What::Mount(class) => matches!(class, VolumeClass::Local | VolumeClass::Overlay),
             _ => false,
         }
@@ -258,6 +268,16 @@ impl Tree {
         tree.add(None, root_what, &root_name, &pick, scene.volumes);
         // The directories whose children the walk lists, in the order made.
         let mut open: Vec<usize> = if scene.file_root { Vec::new() } else { vec![0] };
+        // The links of folders with more than one, each with whether its
+        // folder has another link outside the tree.
+        let mut linked: Vec<(usize, bool)> = Vec::new();
+        // HFS+ makes no link of a folder below another link (so none inside
+        // its own folder), in a volume's root directory, or beside another
+        // link of the same folder: the directories at or below a link, and
+        // each directory with the folders it holds a link of. A link the
+        // picks put in such a place is a folder of its own.
+        let mut below_link: HashSet<usize> = HashSet::new();
+        let mut links_in: HashSet<(usize, u8)> = HashSet::new();
         for (i, pick) in picks.iter().enumerate() {
             let Some(&parent) = open.get(usize::from(pick.0) % open.len().max(1)) else {
                 break;
@@ -265,6 +285,13 @@ impl Tree {
             let what = match What::of(pick.1) {
                 What::Skipped(Skip::Containers) if tree.containers.len() == CONTAINERS.len() => {
                     What::Skipped(Skip::Excluded)
+                }
+                What::LinkedDir
+                    if below_link.contains(&parent)
+                        || links_in.contains(&(parent, pick.2 % 2))
+                        || tree.is_volume_root(parent) =>
+                {
+                    What::Dir
                 }
                 what => what,
             };
@@ -282,11 +309,48 @@ impl Tree {
             if what == What::Skipped(Skip::Containers) {
                 tree.containers.push(at);
             }
+            if what == What::LinkedDir {
+                linked.push((at, pick.2 & 4 != 0));
+                links_in.insert((parent, pick.2 % 2));
+            }
+            if what == What::LinkedDir || below_link.contains(&parent) {
+                below_link.insert(at);
+            }
             if what.opens() {
                 open.push(at);
             }
         }
+        tree.link_folders(&linked);
         tree
+    }
+
+    /// Whether the directory `at` is its volume's root.
+    fn is_volume_root(&self, at: usize) -> bool {
+        let node = &self.nodes[at];
+        self.volumes[node.volume].mount_point == node.path
+    }
+
+    /// Gives the links of each folder with more than one (`linked`, each
+    /// with whether its folder has a link outside the tree, as its first
+    /// link says) the one link count a stat of any of them reads: as many
+    /// as the tree holds of them, and one more for a link outside it. A
+    /// folder with one link in the tree has another outside. What a link
+    /// holds is its own: the walk reads one link of a folder and never
+    /// looks in the others, whatever they would hold.
+    fn link_folders(&mut self, linked: &[(usize, bool)]) {
+        let mut folders: HashMap<(u64, u64), (u32, bool)> = HashMap::new();
+        for &(at, outside) in linked {
+            let entry = &self.nodes[at].entry;
+            folders
+                .entry((entry.dev, entry.ino))
+                .or_insert((0, outside))
+                .0 += 1;
+        }
+        for &(at, _) in linked {
+            let entry = &mut self.nodes[at].entry;
+            let (count, outside) = folders[&(entry.dev, entry.ino)];
+            entry.nlink = (count + u32::from(outside)).max(2);
+        }
     }
 
     /// Adds the entry `what`, named `name`, under `parent`; its index.
@@ -415,6 +479,9 @@ impl Tree {
                 9_000_000 + fresh,
             ),
             What::MayShare => (Share::MayShare, 1, 9_000_000 + fresh),
+            // Its link count is the folder's, set once the tree is made
+            // ([`Tree::link_folders`]).
+            What::LinkedDir => (Share::Hardlink, 2, 8_000_000 + u64::from(choice % 2)),
             w if w.is_dir() => (Share::None, 2, 9_000_000 + fresh),
             _ => (Share::None, 1, 9_000_000 + fresh),
         };
