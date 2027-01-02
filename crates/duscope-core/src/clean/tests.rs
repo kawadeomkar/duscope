@@ -38,7 +38,8 @@ use proptest::prelude::*;
 #[cfg(target_os = "macos")]
 use super::no_mount_in;
 use super::{
-    CleanItem, Method, clean_execute, clean_plan, removal_error, trash_error, within_one_percent,
+    CleanItem, Method, UNEXPECTED, clean_execute, clean_plan, removal_error, trash_error,
+    within_one_percent,
 };
 use crate::CoreError;
 use crate::arena::{Arena, DirRec};
@@ -4209,4 +4210,72 @@ fn p5_walk_19_macos_a_hard_linked_folder_is_refused() {
         assert_eq!(plan.plan.total_frees_bytes, blocks(&root.join("plain/g")));
     }
     drop(attached);
+}
+
+/// Each figure is held to the item it is for: the items before those with
+/// figures, which a command names by path, are held to none, and one wrong
+/// figure refuses its own item alone.
+#[test]
+fn p5_core_28a_each_figure_is_held_to_its_own_item() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    fs::write(root.join("c.bin"), vec![3u8; 70_000]).unwrap();
+    fs::write(root.join("d.bin"), vec![4u8; 200_000]).unwrap();
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let items = ["c.bin", "dir", "d.bin"].map(|name| item(root.join(name)));
+    let plan = clean_plan(&items, &index, &q, Method::Trash).unwrap();
+    let frees: Vec<u64> = plan
+        .plan
+        .items
+        .iter()
+        .map(|item| item.frees_bytes.unwrap())
+        .collect();
+    // The three free different bytes, so a figure of one is no other's.
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        assert!(!within_one_percent(frees[a], frees[b]), "{frees:?}");
+    }
+    let reasons = |expected: &[Option<u64>]| -> Vec<Option<&str>> {
+        let mut plan = plan.clone();
+        plan.refuse_unexpected_items(expected);
+        plan.plan.items.iter().map(|item| item.reason).collect()
+    };
+    let wrong = Some(UNEXPECTED);
+    let (b, c) = (Some(frees[1]), Some(frees[2]));
+    assert_eq!(reasons(&[None, b, c]), [None, None, None]);
+    assert_eq!(reasons(&[None, b, Some(1 << 30)]), [None, None, wrong]);
+    assert_eq!(reasons(&[None, Some(1 << 30), c]), [None, wrong, None]);
+    // Told nothing of any.
+    assert_eq!(reasons(&[None, None, None]), [None, None, None]);
+}
+
+/// As many figures as items or no telling which is whose: fewer, or more,
+/// refuse every item, the ones they would have met among them.
+#[test]
+fn p5_core_28a_figures_that_are_not_one_an_item_refuse_every_item() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let items = [item(root.join("a.bin")), item(root.join("dir"))];
+    let plan = clean_plan(&items, &index, &q, Method::Trash).unwrap();
+    let frees: Vec<u64> = plan
+        .plan
+        .items
+        .iter()
+        .map(|item| item.frees_bytes.unwrap())
+        .collect();
+    let refused = |expected: &[u64]| {
+        let mut plan = plan.clone();
+        plan.refuse_unexpected(expected);
+        plan.refused_count()
+    };
+    assert_eq!(refused(&frees), 0);
+    assert_eq!(refused(&frees[..1]), 2, "one figure for two items");
+    assert_eq!(refused(&[]), 2, "no figure");
+    assert_eq!(
+        refused(&[frees[0], frees[1], 0]),
+        2,
+        "three figures for two items"
+    );
 }

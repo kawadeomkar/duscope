@@ -78,13 +78,13 @@
 //! for each item the move reports moved.
 //!
 //! [`within_one_percent`] is `--expect-bytes`' test, made before anything is
-//! touched. [`Plan::refuse_unexpected`] holds each item to it, for a caller
-//! that names what each item should free (the MCP tool): an item off by
-//! more than 1% is refused, a fact of the plan like any other refusal, and
-//! so is a directory whose bytes no saved scan measured (made since the
-//! scan, not entered by it, or holding what it did not enter), whatever its
-//! figure: `explain` gives none for what it never read, and the walk that
-//! prices it is the plan's own.
+//! touched. [`Plan::refuse_unexpected_items`] holds each item to its own
+//! figure, for a caller that names what each item should free (the MCP
+//! tool): an item off by more than 1% is refused, a fact of the plan like
+//! any other refusal, and so is a directory whose bytes no saved scan
+//! measured (made since the scan, not entered by it, or holding what it did
+//! not enter), whatever its figure: `explain` gives none for what it never
+//! read, and the walk that prices it is the plan's own.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -258,25 +258,38 @@ impl Plan {
         self.unread_count() == 0 && within_one_percent(self.plan.total_frees_bytes, expected)
     }
 
-    /// Refuses, with [`UNEXPECTED`], each item not refused already whose
-    /// `frees_bytes` lies outside 1% of its figure in `expected`, given in
-    /// the plan's order, or is not known, or is a directory no saved scan
-    /// measured ([`Plan::unmeasured`]): its bytes come from the plan's own
-    /// walk, not from the scan a figure is read from, so no figure is held
-    /// to account by it. The plan's totals then count what is left.
+    /// [`Plan::refuse_unexpected_items`], with a figure for every item.
     pub fn refuse_unexpected(&mut self, expected: &[u64]) {
-        let unmeasured: Vec<bool> = (0..self.plan.items.len())
-            .map(|at| self.unmeasured(at))
+        let expected: Vec<Option<u64>> = expected.iter().copied().map(Some).collect();
+        self.refuse_unexpected_items(&expected);
+    }
+
+    /// Refuses, with [`UNEXPECTED`], each item not refused already whose
+    /// `frees_bytes` lies outside 1% of its own figure, or is not known, or
+    /// is a directory no saved scan measured ([`Plan::unmeasured`]): its
+    /// bytes come from the plan's own walk, not from the scan a figure is
+    /// read from, so no figure is held to account by it. The plan's totals
+    /// then count what is left.
+    ///
+    /// `expected` holds one entry for each item, in the plan's order, `None`
+    /// for one given no figure, which is held to none. Any other number of
+    /// them says nothing of which figure is whose: every item is refused.
+    pub fn refuse_unexpected_items(&mut self, expected: &[Option<u64>]) {
+        let paired = expected.len() == self.plan.items.len();
+        let missed: Vec<bool> = (0..self.plan.items.len())
+            .map(|at| match expected.get(at) {
+                Some(None) if paired => false,
+                Some(&Some(figure)) if paired => {
+                    self.unmeasured(at)
+                        || !self.plan.items[at]
+                            .frees_bytes
+                            .is_some_and(|frees| within_one_percent(frees, figure))
+                }
+                _ => true,
+            })
             .collect();
-        for ((item, &expected), unmeasured) in
-            self.plan.items.iter_mut().zip(expected).zip(unmeasured)
-        {
-            if item.action != "refused"
-                && (unmeasured
-                    || !item
-                        .frees_bytes
-                        .is_some_and(|frees| within_one_percent(frees, expected)))
-            {
+        for (item, missed) in self.plan.items.iter_mut().zip(missed) {
+            if missed && item.action != "refused" {
                 item.action = "refused";
                 item.reason = Some(UNEXPECTED);
             }
@@ -287,7 +300,7 @@ impl Plan {
     }
 }
 
-/// The `reason` of an item [`Plan::refuse_unexpected`] refuses.
+/// The `reason` of an item [`Plan::refuse_unexpected_items`] refuses.
 pub const UNEXPECTED: &str = "expectation_mismatch";
 
 /// The most items whose figures [`Drift::message`] names.

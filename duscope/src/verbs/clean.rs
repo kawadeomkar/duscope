@@ -143,7 +143,10 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         Method::Trash
     };
     let mut plan = planned(&items, &resolved.index, &q, method)?;
-    plan.refuse_unexpected(&args.expect_item_bytes);
+    let figures = item_figures(args);
+    if !args.expect_item_bytes.is_empty() {
+        plan.refuse_unexpected_items(&figures);
+    }
     let query = query(args, &plan);
 
     let refused = plan.refused_count();
@@ -476,6 +479,15 @@ fn item_figures_given(args: &CleanArgs) -> Result<(), Failure> {
     .hint("Give one --expect-item-bytes for each --from, in the same order"))
 }
 
+/// What each item should free, in the plan's order: none for the paths,
+/// which come first, then `--expect-item-bytes`' figures, one for each
+/// `--from` handle, in their order.
+fn item_figures(args: &CleanArgs) -> Vec<Option<u64>> {
+    std::iter::repeat_n(None, args.paths.len())
+        .chain(args.expect_item_bytes.iter().copied().map(Some))
+        .collect()
+}
+
 /// What `clean` was asked, with the items as `plan` names them.
 fn query(args: &CleanArgs, plan: &Plan) -> CleanQuery {
     CleanQuery {
@@ -559,7 +571,7 @@ fn failure(
         Method::Permanent => ("deleted", "delete"),
     };
     if refused {
-        if let Some(failure) = unexpected(plan, &args.expect_item_bytes, moved) {
+        if let Some(failure) = unexpected(plan, &item_figures(args), moved) {
             return Some(failure);
         }
         return Some(refused_failure(plan, verb, moved));
@@ -721,7 +733,7 @@ fn refused_places(plan: &Plan) -> String {
 
 /// The failure of a run whose only refused items are the ones
 /// `--expect-item-bytes` refused: which figure the first one missed.
-fn unexpected(plan: &Plan, expected: &[u64], moved: &str) -> Option<Failure> {
+fn unexpected(plan: &Plan, expected: &[Option<u64>], moved: &str) -> Option<Failure> {
     let items = &plan.plan.items;
     if !items
         .iter()
@@ -771,7 +783,7 @@ fn unexpected(plan: &Plan, expected: &[u64], moved: &str) -> Option<Failure> {
         "{count}: {} frees {} bytes, not within 1% of {}",
         item.path,
         thousands(frees),
-        thousands(expected.get(at).copied().unwrap_or(0)),
+        thousands(expected.get(at).copied().flatten().unwrap_or(0)),
     );
     Some(
         Failure::new(Exit::Runtime, "expectation_mismatch", message)
